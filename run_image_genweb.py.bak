@@ -1,0 +1,156 @@
+import argparse
+import os
+import time
+import torch
+import gradio as gr
+from pathlib import Path
+
+# 导入混元及配套组件
+try:
+    from hunyuan_image_3 import HunyuanImage3ForCausalMM
+    from PE.deepseek import DeepSeekClient
+    from PE.system_prompt import system_prompt_universal, system_prompt_text_rendering
+except ImportError:
+    print("❌ 错误：请确保在 HunyuanImage-3.0 项目根目录下运行此脚本。")
+    exit(1)
+
+# ======================== 1. 参数解析 ========================
+def parse_args():
+    parser = argparse.ArgumentParser(description="HunyuanImage3 Web UI (Multi-GPU & Offline)")
+    
+    # 优先读取环境变量 MODEL_PATH，默认指向你提到的目录
+    default_path = os.environ.get("MODEL_PATH", "/data/models/Hunyuan-3.0-Instruct-Distil")
+    parser.add_argument("--model_id", type=str, default=default_path, help="模型本地路径")
+    
+    parser.add_argument("--save", type=str, default="output", help="图片保存目录")
+    parser.add_argument("--image_size", type=str, default="1024x1024", help="默认尺寸")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--diff_infer_steps", type=int, default=50)
+    parser.add_argument("--rewrite", action="store_true", help="是否启用提示词重写")
+    parser.add_argument("--sys_deepseek_prompt", type=str, default="universal")
+    
+    # 网络配置
+    parser.add_argument("--server_name", type=str, default="0.0.0.0")
+    parser.add_argument("--server_port", type=int, default=7860)
+
+    # 官方推荐的推理参数
+    parser.add_argument("--use_system_prompt", type=str, default="en_unified")
+    parser.add_argument("--system_prompt", type=str, default=None)
+    parser.add_argument("--bot_task", type=str, default="image")
+    parser.add_argument("--max_new_tokens", type=int, default=2048)
+    parser.add_argument("--verbose", type=int, default=2)
+    parser.add_argument("--use_taylor_cache", action="store_true")
+
+    return parser.parse_args()
+
+# ======================== 2. 多卡初始化逻辑 ========================
+def init_model():
+    global model, deepseek_client, args
+    print(f"🔄 正在跨卡加载模型（多显卡模式）：{args.model_id}")
+    
+    # 优化显存分配，防止碎片化
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    
+    # 参考官方 run_image_gen.py 的加载配置
+    kwargs = dict(
+        torch_dtype=torch.bfloat16,
+        device_map="auto",        # 👈 核心：自动分配到 4 张显卡
+        low_cpu_mem_usage=True,   # 减少加载时的内存峰值
+        local_files_only=True     # 强制离线，不访问网络
+    )
+    
+    try:
+        model = HunyuanImage3ForCausalMM.from_pretrained(args.model_id, **kwargs)
+        model.load_tokenizer(args.model_id)
+        
+        # 打印显存占用确认多卡工作
+        for i in range(torch.cuda.device_count()):
+            print(f" ✅ GPU {i} 已分配: {torch.cuda.memory_allocated(i)/1024**3:.2f} GB")
+            
+    except Exception as e:
+        print(f"❌ 模型加载失败: {e}")
+        exit(1)
+
+    if args.rewrite:
+        # 注意：离线环境下 DeepSeek 重写需确保 API 可达或使用本地模型
+        deepseek_client = DeepSeekClient(os.getenv("DEEPSEEK_KEY_ID"), os.getenv("DEEPSEEK_KEY_SECRET"))
+    else:
+        deepseek_client = None
+
+# ======================== 3. Web 对话逻辑 ========================
+def chat_response(message, history, selected_size):
+    global generate_count, args, model, deepseek_client
+    
+    # 适配 Gradio 5.x 消息对象
+    prompt_text = message["text"] if isinstance(message, dict) else str(message)
+    if not prompt_text.strip():
+        return {"text": "⚠️ 提示词不能为空"}
+
+    # 提示词重写逻辑
+    if args.rewrite and deepseek_client:
+        sys_p = system_prompt_universal if args.sys_deepseek_prompt == "universal" else system_prompt_text_rendering
+        prompt_text, _ = deepseek_client.run_single_recaption(sys_p, prompt_text)
+        print(f"✨ 重写提示词: {prompt_text}")
+
+    generate_count += 1
+    print(f"🚀 [任务 {generate_count}] 尺寸: {selected_size} | 提示词: {prompt_text[:30]}...")
+
+    try:
+        # 调用官方 generate_image 接口
+        cot_text, samples = model.generate_image(
+            prompt=prompt_text,
+            seed=args.seed,
+            image_size=selected_size,
+            use_system_prompt=args.use_system_prompt,
+            system_prompt=args.system_prompt,
+            bot_task=args.bot_task,
+            diff_infer_steps=args.diff_infer_steps,
+            verbose=args.verbose,
+            max_new_tokens=args.max_new_tokens,
+            use_taylor_cache=args.use_taylor_cache
+        )
+
+        # 保存图片
+        os.makedirs(args.save, exist_ok=True)
+        save_path = os.path.join(args.save, f"web_{int(time.time())}.png")
+        samples[0].save(save_path)
+
+        # 修复返回值以适配 Gradio 5.x
+        return {
+            "text": f"✅ 生成成功！\n**最终提示词**: {prompt_text}",
+            "files": [save_path]
+        }
+    except Exception as e:
+        return {"text": f"❌ 生成失败: {str(e)}"}
+
+# ======================== 4. 主程序 ========================
+def main():
+    global args, generate_count
+    generate_count = 0
+    args = parse_args()
+    
+    init_model()
+
+    with gr.Blocks(title="HunyuanImage3 Multi-GPU") as demo:
+        gr.Markdown("# 🏮 HunyuanImage3 多卡离线版")
+        
+        with gr.Row():
+            size_selector = gr.Dropdown(
+                label="选择尺寸",
+                choices=["1024x1024", "720x1280", "1280x720", "2048x2048"],
+                value=args.image_size
+            )
+        
+        gr.ChatInterface(
+            fn=chat_response,
+            type="messages", # Gradio 5.x 推荐协议
+            additional_inputs=[size_selector],
+            multimodal=True,
+            examples=[["一个穿着汉服的少女在桃花林中"]]
+        )
+
+    demo.queue()
+    demo.launch(server_name=args.server_name, server_port=args.server_port)
+
+if __name__ == "__main__":
+    main()

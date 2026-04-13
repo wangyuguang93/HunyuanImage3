@@ -1,0 +1,156 @@
+import argparse
+import os
+import time
+import torch
+import gradio as gr
+from PIL import Image
+
+# 尝试导入混元官方组件
+try:
+    from hunyuan_image_3 import HunyuanImage3ForCausalMM
+except ImportError:
+    print("❌ 错误：请确保在项目根目录下运行此脚本。")
+    exit(1)
+
+# ======================== 1. 参数解析 ========================
+def parse_args():
+    parser = argparse.ArgumentParser(description="HunyuanImage3 High-Res Multi-GPU UI")
+    default_path = os.environ.get("MODEL_PATH", "/data/models/Hunyuan-3.0-Instruct-Distil")
+    parser.add_argument("--model_id", type=str, default=default_path)
+    parser.add_argument("--save", type=str, default="output")
+    parser.add_argument("--server_name", type=str, default="0.0.0.0")
+    parser.add_argument("--server_port", type=int, default=7860)
+    
+    # 你的核心启动参数对齐
+    parser.add_argument("--diff_infer_steps", type=int, default=8)
+    parser.add_argument("--moe_impl", type=str, default="eager")
+    parser.add_argument("--attn_impl", type=str, default="sdpa")
+    return parser.parse_known_args()[0]
+
+# ======================== 2. 模型初始化 (4卡并行) ========================
+def init_model():
+    global model, args
+    args = parse_args()
+    print(f"🔄 正在初始化多显卡环境 (4卡模式)，路径: {args.model_id}")
+    
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    
+    try:
+        model = HunyuanImage3ForCausalMM.from_pretrained(
+            args.model_id,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",        # 👈 核心：自动分布到 4 张显卡
+            moe_impl=args.moe_impl,
+            attn_implementation=args.attn_impl,
+            local_files_only=True
+        )
+        model.load_tokenizer(args.model_id)
+        
+        print("📊 显卡负载分配成功：")
+        for i in range(torch.cuda.device_count()):
+            used = torch.cuda.memory_allocated(i) / 1024**3
+            print(f" - GPU {i}: {used:.2f} GB")
+    except Exception as e:
+        print(f"❌ 加载失败: {e}")
+        exit(1)
+
+# ======================== 3. 生成逻辑 (纠正比例与分辨率) ========================
+def generate_fn(prompt_text, selected_size, steps, seed_val):
+    global model, args
+    
+    if not prompt_text.strip():
+        return None, "⚠️ 提示词不能为空"
+
+    # 1. 种子防错
+    try:
+        run_seed = int(seed_val) if (seed_val is not None and seed_val != -1) else int(time.time() % 1000000)
+    except:
+        run_seed = 42
+
+    # 2. 核心修复：手动翻转宽高顺序
+    # 针对你反馈的“720x1280出横图”问题，在此将宽和高强行交换
+    try:
+        w_in, h_in = selected_size.split('x')
+        # 交换位置传给模型：如果选 720x1280，实际传 1280x720
+        target_size = f"{h_in}x{w_in}"
+        print(f"🔄 比例纠正逻辑生效：前端选择 {selected_size} -> 实际对调为 {target_size} 传给模型")
+    except:
+        target_size = selected_size
+
+    print(f"--- 后台推理调试 ---")
+    print(f"请求分辨率: {selected_size} (已转义为 {target_size})")
+    print(f"请求种子: {run_seed} | 步数: {steps}")
+
+    try:
+        # 3. 执行生成
+        # 将 use_system_prompt 设为 None，防止模型内部 LLM 把 2048 降级为 1024
+        cot_text, samples = model.generate_image(
+            prompt=prompt_text,
+            seed=run_seed,
+            image_size=target_size,
+            use_system_prompt=None,  # 👈 关键：不使用内部重写，严格执行尺寸要求
+            bot_task="image",
+            diff_infer_steps=int(steps),
+            max_new_tokens=2048,
+            verbose=2
+        )
+
+        # 4. 验证最终物理尺寸
+        actual_w, actual_h = samples[0].size
+        print(f"✅ 物理生成成功！最终尺寸: {actual_w}x{actual_h}")
+
+        os.makedirs(args.save, exist_ok=True)
+        save_path = os.path.abspath(os.path.join(args.save, f"res_{int(time.time())}.png"))
+        samples[0].save(save_path)
+        
+        return save_path, f"✅ 生成完成: {actual_w}x{actual_h} | 种子: {run_seed}"
+    except Exception as e:
+        print(f"❌ 生成失败: {e}")
+        return None, f"发生错误: {str(e)}"
+
+# ======================== 4. 界面布局 (解决全屏小图) ========================
+def main():
+    init_model()
+
+    with gr.Blocks(title="Hunyuan 3.0 Pro UI") as demo:
+        gr.Markdown("# 🏮 HunyuanImage3 高清原图看板 (多卡版)")
+        
+        with gr.Row():
+            # 左侧面板
+            with gr.Column(scale=1):
+                prompt_input = gr.Textbox(label="提示词", lines=5, value="一个JK美女")
+                
+                with gr.Row():
+                    size_dropdown = gr.Dropdown(
+                        label="分辨率 (宽x高)", 
+                        choices=["1024x1024", "720x1280", "1280x720", "2048x2048"], 
+                        value="1024x1024"
+                    )
+                    steps_slider = gr.Slider(label="推理步数", minimum=1, maximum=50, value=8, step=1)
+                
+                seed_input = gr.Number(label="随机种子 (-1为随机)", value=-1, precision=0)
+                run_btn = gr.Button("🎨 立即生成", variant="primary")
+                status_box = gr.Markdown("状态: 就绪")
+
+            # 右侧高清区
+            with gr.Column(scale=2):
+                # height=None 允许组件随图片长宽比自动拉伸，不会强行压缩
+                result_display = gr.Image(
+                    label="生成结果 (支持原图查看/下载)", 
+                    type="filepath", 
+                    show_download_button=True,
+                    interactive=False,
+                    height=None
+                )
+        
+        # 绑定点击
+        run_btn.click(
+            fn=generate_fn,
+            inputs=[prompt_input, size_dropdown, steps_slider, seed_input],
+            outputs=[result_display, status_box]
+        )
+
+    demo.launch(server_name=args.server_name, server_port=args.server_port)
+
+if __name__ == "__main__":
+    main()

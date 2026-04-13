@@ -1,0 +1,136 @@
+import argparse
+import os
+import time
+from pathlib import Path
+import torch
+import gradio as gr
+
+# 假设这些是你的本地依赖
+# from hunyuan_image_3 import HunyuanImage3ForCausalMM
+# from PE.deepseek import DeepSeekClient
+# from PE.system_prompt import system_prompt_universal, system_prompt_text_rendering
+
+# ======================== 1. 参数解析函数 ========================
+def parse_args():
+    parser = argparse.ArgumentParser(description="HunyuanImage3 Web UI")
+    parser.add_argument("--save", type=str, default="output", help="图片保存目录")
+    parser.add_argument("--image_size", type=str, default="1024x1024", help="默认图片尺寸")
+    parser.add_argument("--seed", type=int, default=42, help="随机种子")
+    parser.add_argument("--rewrite", action="store_true", help="是否启用提示词重写")
+    parser.add_argument("--sys_deepseek_prompt", type=str, default="universal")
+    parser.add_argument("--server_name", type=str, default="0.0.0.0")
+    parser.add_argument("--server_port", type=int, default=7860)
+    # 此处省略其他模型相关的特定参数，请根据你的原代码补全
+    return parser.parse_known_args()[0]
+
+# ======================== 2. 环境与模型初始化 ========================
+def set_reproducibility(seed):
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+def init_model():
+    global model, deepseek_client
+    print("🔄 正在初始化模型，请稍候...")
+    # 这里替换为您实际的模型加载逻辑
+    # model = HunyuanImage3ForCausalMM.from_pretrained(...) 
+    model = type('MockModel', (), {'generate_image': lambda **k: ("COT text", [type('MockImg', (), {'save': lambda s, p: None})()])})()
+    deepseek_client = None # 替换为 DeepSeekClient()
+    print("✅ 模型加载完成")
+
+# ======================== 3. Web 对话核心函数 ========================
+def chat_response(message, history, selected_size):
+    global generate_count, args
+    
+    # 动态覆盖尺寸参数
+    args.image_size = selected_size
+    
+    if not message.get("text", "").strip() if isinstance(message, dict) else not message.strip():
+        return {"text": "请输入有效的提示词！"}
+
+    # Gradio 5.x 的 message 可能是个字典 {"text": "...", "files": []}
+    prompt = message["text"].strip() if isinstance(message, dict) else message.strip()
+    
+    # 模拟提示词重写逻辑 (如果有)
+    # if args.rewrite and deepseek_client:
+    #     prompt, _ = deepseek_client.run_single_recaption(...)
+
+    generate_count += 1
+    print(f"\n🚀 生成第 {generate_count} 张图片：{prompt} [尺寸: {selected_size}]")
+
+    # 调用模型生成 (此处保持你原有的调用逻辑)
+    cot_text, samples = model.generate_image(
+        prompt=prompt,
+        seed=args.seed,
+        image_size=args.image_size,
+        # ... 其他 args 参数 ...
+    )
+
+    # 保存图片
+    if not os.path.exists(args.save):
+        os.makedirs(args.save)
+    save_path = os.path.join(args.save, f"web_image_{generate_count}_{int(time.time())}.png")
+    
+    # 注意：这里假设 samples[0] 是 PIL 对象
+    try:
+        samples[0].save(save_path)
+    except AttributeError:
+        # 如果是 Mock 环境则创建一个空白图防止报错
+        from PIL import Image
+        Image.new('RGB', (100, 100)).save(save_path)
+
+    print(f"✅ 生成完成：{save_path}")
+
+    # ======================== 核心修复：Gradio 5.x 返回格式 ========================
+    # 必须返回一个字典，包含 text 和 files 键，否则会报 'tuple' object has no attribute 'get'
+    return {
+        "text": f"✨ 生成成功！尺寸：{selected_size}\n提示词：{prompt}",
+        "files": [save_path]
+    }
+
+# ======================== 4. 主程序入口 ========================
+def main():
+    global args, generate_count
+    generate_count = 0
+    args = parse_args()
+    
+    set_reproducibility(args.seed)
+    init_model()
+
+    # 使用 Blocks 布局
+    with gr.Blocks(title="HunyuanImage3 UI") as demo:
+        gr.Markdown("# 🏮 HunyuanImage3 对话式图像生成")
+        gr.Markdown("输入提示词生成图片。模型仅加载一次。")
+
+        with gr.Row():
+            # 尺寸选择器
+            size_selector = gr.Dropdown(
+                label="图片尺寸 (Image Size)",
+                choices=["1024x1024", "720x1280", "1280x720", "2048x2048"],
+                value=args.image_size,
+                scale=1
+            )
+        
+        # ChatInterface 组件
+        gr.ChatInterface(
+            fn=chat_response,
+            type="messages", # 关键：声明使用 Gradio 5 的消息协议
+            additional_inputs=[size_selector],
+            examples=[
+                ["古镇里一个汉服美女"],
+                ["星空下的海边城堡"],
+                ["一只可爱的橘猫在沙发上睡觉"]
+            ],
+            multimodal=True # 允许处理多模态输入/输出
+        )
+
+    # 启动服务
+    demo.queue()
+    demo.launch(
+        server_name=args.server_name,
+        server_port=args.server_port,
+        share=False
+    )
+
+if __name__ == "__main__":
+    main()

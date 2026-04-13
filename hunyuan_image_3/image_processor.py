@@ -522,7 +522,7 @@ class HunyuanImage3ImageProcessor(object):
                 # Find all image content in the message
                 visuals = [
                     content
-                    for content in message["content"]
+                    for content in message["content"]                   
                     if isinstance(content, dict) and content["type"] in ["image"]
                 ]
                 # Extract image sources from visual content

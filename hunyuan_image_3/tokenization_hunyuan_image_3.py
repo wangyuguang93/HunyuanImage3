@@ -206,18 +206,40 @@ class ImageInfo:
         self.add_image_shape_token = kwargs.get("add_image_shape_token", True)
         self.add_timestep_r_token = kwargs.get("add_timestep_r_token", False)
 
-    def __getitem__(self, key: str) -> Any:
-        """Allow dictionary-like access to attributes."""
+    def __getitem__(self, key):
+      """Allow dictionary-like access to attributes or integer indexing."""
+    # 如果 key 是整数，尝试按预定义的属性顺序返回（模拟序列行为）
+      if isinstance(key, int):
+        # 定义 ImageInfo 中主要属性的顺序
+        attrs = [
+            'image_type', 'image_tensor', 'image_width', 'image_height',
+            'token_width', 'token_height', 'image_token_length', 'base_size',
+            'ratio_index', 'ori_image_width', 'ori_image_height'
+        ]
+        if 0 <= key < len(attrs):
+            attr_name = attrs[key]
+            if hasattr(self, attr_name):
+                return getattr(self, attr_name)
+        raise IndexError("Index out of range for ImageInfo")
+    
+    # 如果 key 是字符串，执行原有的属性检查逻辑
+      if isinstance(key, str):
         if hasattr(self, key):
             return getattr(self, key)
         raise KeyError(f"Key '{key}' not found in ImageInfo")
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        """Allow dictionary-like assignment to attributes."""
+    
+    # 支持其他类型（如 slice）
+        raise TypeError(f"Index must be int or str, not {type(key)}")
+    
+    def __setitem__(self, key, value):
+      """Allow dictionary-like assignment to attributes."""
+      if isinstance(key, str):
         if hasattr(self, key):
             setattr(self, key, value)
         else:
             raise KeyError(f"Key '{key}' not found in ImageInfo")
+      else:
+        raise KeyError(f"Key must be string, not {type(key)}")
 
     def __contains__(self, key: str) -> bool:
         """Check if the key exists in the ImageInfo object."""

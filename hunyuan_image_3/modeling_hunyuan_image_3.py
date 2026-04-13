@@ -1180,6 +1180,8 @@ class HunyuanMoE(nn.Module):
         reshaped_input = hidden_states.reshape(-1, hidden_size) # [bsz*seq_len, hidden_size]
 
         with nvtx.range("MoE"):
+            self._moe_impl = "other"
+
             if self._moe_impl == "flashinfer":
                 # Get expert weights
                 if not self._weights_initialized:
@@ -2728,18 +2730,127 @@ class HunyuanImage3ForCausalMM(HunyuanImage3PreTrainedModel, GenerationMixin):
         return out
 
     def prepare_model_inputs(
-            self,
-            prompt: str | list[str] = None,
-            image: InputImage | list[InputImage] = None,
-            mode="gen_text",
-            system_prompt=None,
-            cot_text=None,
-            image_size="auto",
-            message_list=None,
-            device=None,
-            max_new_tokens=None,
-            **kwargs,
+        self,
+        prompt: str | list[str] = None,
+        image: InputImage | list[InputImage] = None,
+        mode="gen_text",
+        system_prompt=None,
+        cot_text=None,
+        image_size="auto",
+        message_list=None,
+        device=None,
+        max_new_tokens=None,
+        **kwargs,
     ):
+        device = default(device, self.device)
+        
+        # 1. apply chat template
+        cfg_factor = {"gen_text": 1, "gen_image": 2}
+        if self.config.cfg_distilled:
+            cfg_factor["gen_image"] = 1
+        
+        bot_task = kwargs.pop("bot_task", "auto")
+        
+        out = kwargs.pop('tokenizer_output', None)
+        if out is None:
+            out = self.preprocess_inputs(
+                prompt=prompt,
+                image=image,
+                mode=mode,
+                system_prompt=system_prompt,
+                cot_text=cot_text,
+                image_size=image_size,
+                message_list=message_list,
+                cfg_factor=cfg_factor[mode],
+                bot_task=bot_task,
+                **kwargs,
+            )
+        output, sections = out['output'], out['sections']
+        batch_size = out['batch_size']
+        batch_cond_images = out['batch_cond_images']
+        batch_gen_image_info = out['batch_gen_image_info']
+        stop_token_id = out['stop_token_id']
+
+        # -- 2.3 seed
+        seeds = self.prepare_seed(seed=kwargs.get('seed'), batch_size=batch_size)
+        generator = [torch.Generator(self.device).manual_seed(seed) for seed in seeds]
+
+        # 4. Encode conditional images
+        cond_vae_images, cond_timesteps, cond_vit_images = self._encode_cond_image(
+            batch_cond_images, cfg_factor[mode], generator=generator,
+        )
+        cond_vit_image_kwargs = self._prepare_vit_image_kwargs(batch_cond_images, cfg_factor[mode])
+
+        # 5. Build position embeddings
+        rope_image_info = self.build_batch_rope_image_info(output, sections)
+
+        # 6. Build kv cache
+        if mode == "gen_image":
+            max_cache_len = output.tokens.shape[1]
+        else:
+            max_cache_len = output.tokens.shape[1] + default(max_new_tokens, self.generation_config.max_length)
+        cache = HunyuanStaticCache(
+            config=self.config,
+            max_batch_size=batch_size * cfg_factor[mode],
+            max_cache_len=max_cache_len,
+            dtype=self.dtype,
+            dynamic=mode == "gen_text",
+        )
+
+        # 7. Build position ids
+        batch_position_ids = torch.arange(
+            0, output.tokens.shape[1], dtype=torch.long, device=device)[None].expand(
+            batch_size * cfg_factor[mode], -1)
+
+        # 8. Define stop tokens by tasks
+        # --- 修复开始：处理 KeyError: 'image' ---
+        tkw = self._tokenizer
+        
+        # 修复逻辑：
+        # 1. 如果是图像生成模式，不需要 eos_token_id（由扩散步数控制）
+        # 2. 如果是文本生成，检查 bot_task 是否在字典中，如果不在则使用默认值
+        if mode == "gen_image":
+            eos_token_id = None
+        else:
+            # 尝试获取停止词 ID，如果 'image' 键不存在，则回退到 'auto' 或 'final'
+            if bot_task in stop_token_id:
+                eos_token_id = stop_token_id[bot_task]
+            else:
+                # 防御性编程：防止 KeyError
+                eos_token_id = stop_token_id.get('auto', stop_token_id.get('final', [tkw.eos_token_id]))
+        # --- 修复结束 ---
+
+        # 9. Build model input kwargs
+        model_input_kwargs = dict(
+            input_ids=output.tokens.to(device),
+            position_ids=batch_position_ids,
+            past_key_values=cache,
+            mode=mode,
+            rope_image_info=rope_image_info,
+            image_mask=to_device(output.gen_image_mask, device),
+            timesteps_index=to_device(output.gen_timestep_scatter_index, device),
+            guidance_index=to_device(output.guidance_scatter_index, device),
+            timesteps_r_index=to_device(output.gen_timestep_r_scatter_index, device),
+            cond_vae_images=to_device(cond_vae_images, device),
+            cond_vae_image_mask=to_device(output.vae_image_mask, device),
+            cond_timesteps=to_device(cond_timesteps, device),
+            cond_timesteps_index=to_device(output.cond_timestep_scatter_index, device),
+            cond_vit_images=to_device(cond_vit_images, device),
+            cond_vit_image_mask=to_device(output.vit_image_mask, device),
+            cond_vit_image_kwargs=to_device(cond_vit_image_kwargs, device),
+            # for inner usage
+            tokenizer_output=output,
+            batch_gen_image_info=batch_gen_image_info,
+            generator=generator,
+            batch_cond_images=batch_cond_images,
+            # generation config
+            eos_token_id=eos_token_id,
+            max_new_tokens=max_new_tokens,
+            gen_timestep_scatter_index=to_device(output.gen_timestep_scatter_index, device),
+        )
+        return model_input_kwargs
+
+
         device = default(device, self.device)
 
         # 1. apply chat template
